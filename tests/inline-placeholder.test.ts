@@ -321,6 +321,102 @@ describe('encodeInline 排版空白折叠（不得产生 <br>）', () => {
   });
 });
 
+// linkedom 没有 getComputedStyle：给元素打上 data-ws 后由这个桩返回，
+// 用来复现「站点用 white-space: pre-wrap 承载换行」的容器（X 推文正文形态）。
+function stubWhiteSpace(value: string): void {
+  const view = document.defaultView as unknown as Record<string, unknown>;
+  view.getComputedStyle = (node: Element) => ({
+    getPropertyValue: (prop: string) => (prop === 'white-space' ? node.getAttribute('data-ws') ?? value : ''),
+    whiteSpace: node.getAttribute('data-ws') ?? value,
+  });
+}
+
+describe('encodeInline 保留可见换行（white-space 感知）', () => {
+  // 报障场景：X 的推文正文容器是 `div[dir=auto].whitespace-pre-wrap`，段落之间
+  // 只有字面 `\n\n`、没有 <br>。旧实现一律折叠成空格，整条推文挤成一团。
+  test('pre-wrap 容器里的段落换行原样保留', () => {
+    stubWhiteSpace('pre-wrap');
+    const div = document.createElement('div') as HTMLElement;
+    div.textContent = '第一段\n\n第二段';
+
+    expect(encodeInline(div).placeholderText).toBe('第一段\n\n第二段');
+  });
+
+  test('pre-wrap 容器的往返：换行还原为 <br>，段落结构不丢', () => {
+    stubWhiteSpace('pre-wrap');
+    const div = document.createElement('div') as HTMLElement;
+    div.textContent = 'para one\n\npara two';
+
+    const encoded = encodeInline(div);
+    const decoded = decodeInline(encoded.placeholderText, encoded.fragments, encoded.styleTemplates);
+    const holder = document.createElement('div');
+    holder.appendChild(decoded);
+
+    expect(holder.querySelectorAll('br').length).toBe(2);
+    expect(holder.textContent).toBe('para onepara two');
+  });
+
+  test('pre-line 下换行保留、缩进空格折叠（该模式下空格本就不可见）', () => {
+    stubWhiteSpace('pre-line');
+    const div = document.createElement('div') as HTMLElement;
+    div.textContent = 'line a\n    line b\n\tline c';
+
+    expect(encodeInline(div).placeholderText).toBe('line a\nline b\nline c');
+  });
+
+  test('pre-wrap / break-spaces 下空格也是可见字符，连空格一起保留', () => {
+    // 这两种模式下站点的缩进与对齐由空格渲染出来，压缩等于制造同类信息丢失。
+    for (const ws of ['pre-wrap', 'break-spaces']) {
+      stubWhiteSpace(ws);
+      const div = document.createElement('div') as HTMLElement;
+      div.textContent = 'a\n    b\n\nc';
+      expect(encodeInline(div).placeholderText).toBe('a\n    b\n\nc');
+    }
+  });
+
+  test('pre / pre-line / break-spaces 同样保留换行', () => {
+    for (const ws of ['pre', 'pre-line', 'break-spaces']) {
+      stubWhiteSpace(ws);
+      const div = document.createElement('div') as HTMLElement;
+      div.textContent = 'a\nb';
+      expect(encodeInline(div).placeholderText).toBe('a\nb');
+    }
+  });
+
+  test('white-space: normal / nowrap 仍然折叠（Reddit summary 不被撑高）', () => {
+    for (const ws of ['normal', 'nowrap']) {
+      stubWhiteSpace(ws);
+      const div = document.createElement('div') as HTMLElement;
+      div.textContent = 'a\n\nb';
+      expect(encodeInline(div).placeholderText).toBe('a b');
+    }
+  });
+
+  test('换行保留按文本节点父元素判定：内层 normal 子元素照旧折叠', () => {
+    stubWhiteSpace('pre-wrap');
+    const div = document.createElement('div') as HTMLElement;
+    div.innerHTML = '外\n<span data-ws="normal">内\n文</span>';
+
+    // 外层文本节点保留换行；内层 span 被覆盖成 normal，换行折叠为空格
+    expect(encodeInline(div).placeholderText).toBe('外\n<s0>内 文</s0>');
+  });
+
+  test('无 getComputedStyle 的环境按 normal 处理，行为不变', () => {
+    // linkedom 本身没有 getComputedStyle；上面几个用例在 defaultView 上打了桩，
+    // 这里摘掉桩，验证真实测试环境下的回落路径。
+    const view = document.defaultView as unknown as Record<string, unknown>;
+    const saved = view.getComputedStyle;
+    delete view.getComputedStyle;
+    try {
+      const div = document.createElement('div') as HTMLElement;
+      div.textContent = 'a\nb';
+      expect(encodeInline(div).placeholderText).toBe('a b');
+    } finally {
+      if (saved !== undefined) view.getComputedStyle = saved;
+    }
+  });
+});
+
 describe('hasTranslatableText：区分「有字面文本」与「只剩占位符」', () => {
   test('直接文本 → true', () => {
     const p = document.createElement('p') as HTMLElement;

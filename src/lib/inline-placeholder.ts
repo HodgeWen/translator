@@ -50,35 +50,101 @@ interface EncodeContext {
   fragments: DocumentFragment[];
   styleTemplates: Element[];
   parts: string[];
+  /** 每个元素空白处理策略的缓存（同一次编码内复用，避免重复 getComputedStyle） */
+  whitespaceCache: WeakMap<Element, WhitespaceMode>;
+}
+
+/**
+ * 文本节点的空白处理策略，按元素计算后的 white-space 归档：
+ * - `collapse`：normal / nowrap —— 换行只折叠成空格（浏览器即如此渲染）
+ * - `pre-line`：保留换行，但空格 / 制表仍折叠
+ * - `preserve`：pre / pre-wrap / break-spaces —— 换行与空格都是可见字符
+ */
+type WhitespaceMode = 'collapse' | 'pre-line' | 'preserve';
+
+/** 读元素计算后的 white-space；无 getComputedStyle（bun:test + linkedom）时按 normal 处理。 */
+function readWhiteSpace(el: Element): string {
+  const view = el.ownerDocument?.defaultView;
+  if (typeof view?.getComputedStyle !== 'function') return '';
+  const style = view.getComputedStyle(el);
+  return style.getPropertyValue('white-space') || style.whiteSpace || '';
+}
+
+function toWhitespaceMode(whiteSpace: string): WhitespaceMode {
+  if (whiteSpace === 'pre-line') return 'pre-line';
+  if (whiteSpace === 'pre' || whiteSpace === 'pre-wrap' || whiteSpace === 'break-spaces') return 'preserve';
+  return 'collapse';
+}
+
+/**
+ * 该元素的空白处理策略。按**文本节点的直接父元素**判定而不是编码根元素：
+ * white-space 可被内层元素单独覆盖（正文容器 pre-wrap 内的
+ * `<span style="white-space:normal">`）。
+ */
+function whitespaceModeOf(ctx: EncodeContext, el: Element | null): WhitespaceMode {
+  if (!el) return 'collapse';
+  const cached = ctx.whitespaceCache.get(el);
+  if (cached !== undefined) return cached;
+  const mode = toWhitespaceMode(readWhiteSpace(el));
+  ctx.whitespaceCache.set(el, mode);
+  return mode;
+}
+
+/** 连续换行的个数：\r\n 记一次，孤立 \r（老式文本）同样记一次 */
+function countLineBreaks(run: string): number {
+  let count = 0;
+  for (let i = 0; i < run.length; i++) {
+    const ch = run[i];
+    if (ch === '\n') count++;
+    else if (ch === '\r') {
+      count++;
+      if (run[i + 1] === '\n') i++;
+    }
+  }
+  return count;
+}
+
+/**
+ * 按「浏览器如何渲染」编码文本节点的空白。
+ *
+ * `collapse`（normal / nowrap）：连续可折叠空白（空格 / 制表 / 换行）渲染时塌缩成
+ * 一个空格，若把源码换行原样透传，decodeInline 会按「\n → <br>」的既有契约把它
+ * 还原成**换行节点**：grid / flex 容器里这些 <br> 会变成额外的网格项，凭空撑开
+ * 布局（Reddit 评论头 <summary> 实测 36px → 104px，整页结构崩坏）。所以此时含换行
+ * 的空白段一律折叠成单个空格。
+ *
+ * `pre-line` / `preserve`：源码换行**本来就是可见换行**，折叠等于丢内容。X（Twitter）
+ * 的推文正文就是这一类（`whitespace-pre-wrap`，段落之间只有 `\n\n`、没有 <br>），
+ * 旧的「一律折叠」让整条推文挤成一团 —— 这就是用户报障的换行丢失。此时按源码换行
+ * 的个数还原换行；pre-line 下空格仍会折叠，所以同一空白段里的空格一并压掉。
+ *
+ * `preserve`（pre / pre-wrap / break-spaces）里空格也是可见字符，不做任何折叠：
+ * 站点的缩进、对齐都是它渲染出来的，压缩等于又制造一次同类信息丢失。
+ *
+ * 纯空格 / 制表段（不含换行）在 `collapse` 下**原样保留**：
+ *   - 渲染上完全等价（HTML 本来就把连续空格塌缩成一个），无结构风险；
+ *   - 改动它们会让缓存键漂移 —— 缓存键含请求文本，且写缓存时按
+ *     `sourceText !== text` 校验，文本变一个字符就是一次全量 miss。
+ *
+ * NBSP（\u00a0）始终不参与折叠：它是站点刻意保留的不换行空格，折叠会改变断行
+ * 行为。注意 JS 的 \s 包含 \u00a0，必须显式排除。
+ */
+function encodeTextWhitespace(text: string, mode: WhitespaceMode): string {
+  if (mode === 'preserve') return text;
+  return text.replace(/[^\S\u00a0]+/g, run => {
+    if (!/[\r\n]/.test(run)) return run;
+    if (mode === 'collapse') return ' ';
+    return '\n'.repeat(countLineBreaks(run));
+  });
 }
 
 function encodeNode(ctx: EncodeContext, node: Node): void {
   if (node.nodeType === Node.TEXT_NODE) {
-    // 按「浏览器如何渲染」编码文本：white-space: normal 下，连续可折叠空白
-    // （空格 / 制表 / 换行）在渲染时塌缩成一个空格。若把源码换行原样透传，
-    // decodeInline 会按「\n → <br>」的既有契约把它还原成**换行节点**：
-    // grid / flex 容器里这些 <br> 会变成额外的网格项，凭空撑开布局
-    // （Reddit 评论头 <summary> 实测 36px → 104px，整页结构崩坏）。
-    //
-    // 因此协议里的 \n 只保留「真实换行」一种来源：源码的 <br>（下方显式编码）。
-    //
-    // ── 只折叠「含换行」的空白段，纯空格段原样保留 ──────────────────────
-    // 换行是唯一会被还原成 <br> 的字符，所以只有含 \r / \n 的空白段需要归一化。
-    // 纯空格 / 制表段（如正文里的双空格 "red.  Piece"）**原样保留**：
-    //   - 渲染上完全等价（HTML 本来就把连续空格塌缩成一个），无结构风险；
-    //   - 改动它们会让缓存键漂移 —— 缓存键含请求文本，且写缓存时按
-    //     `sourceText !== text` 校验，文本变一个字符就是一次全量 miss。
-    // 收窄归一化范围，等于在不放松安全边界的前提下保住更多既有缓存命中。
-    //
-    // NBSP（\u00a0）始终不参与折叠：它是站点刻意保留的不换行空格，折叠会
-    // 改变断行行为。注意 JS 的 \s 包含 \u00a0，必须显式排除。
-    //
-    // 已知边界：white-space: pre / pre-wrap 的元素里源码换行本应渲染成换行，
-    // 这里会塌缩成空格。此类容器通常是代码块（PRE / CODE 已在 HARD_EXCLUDE /
-    // KEEP 分支被整体保留，不走本路径），正文极少使用 pre-wrap，故接受该取舍。
-    ctx.parts.push((node.textContent ?? '').replace(/[^\S\u00a0]+/g, ws => (
-      ws.includes('\n') || ws.includes('\r') ? ' ' : ws
-    )));
+    const text = node.textContent ?? '';
+    // 只有文本里真出现换行才问一次 computedStyle：绝大多数段落没有换行，
+    // 这样不会为每一段都触发样式计算（X 这类 pre-wrap 容器才付这份代价）。
+    const mode = /[\r\n]/.test(text) ? whitespaceModeOf(ctx, node.parentElement) : 'collapse';
+    ctx.parts.push(encodeTextWhitespace(text, mode));
     return;
   }
   if (node.nodeType !== Node.ELEMENT_NODE) return;
@@ -111,7 +177,12 @@ function encodeNode(ctx: EncodeContext, node: Node): void {
 
 /** 把块级元素的子孙编码为占位文本、Flat 片段及样式模板。 */
 export function encodeInline(el: HTMLElement): InlineEncodedBlock {
-  const ctx: EncodeContext = { fragments: [], styleTemplates: [], parts: [] };
+  const ctx: EncodeContext = {
+    fragments: [],
+    styleTemplates: [],
+    parts: [],
+    whitespaceCache: new WeakMap(),
+  };
   for (const child of Array.from(el.childNodes)) {
     encodeNode(ctx, child);
   }
