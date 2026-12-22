@@ -39,4 +39,13 @@ describe('shouldSkipByLanguage 目标语言跳过判定', () => {
   test('祖先 lang="en" + 目标 en 维持前缀比对跳过（非 CJK 现状）', () => {
     expect(shouldSkipByLanguage(null, 'en', '今天天气真好，我们出去散步吧。', 'en')).toBe(true);
   });
+
+  test('日英混排技术文本（假名占比 10%~24%）不被误判为中文而跳过', () => {
+    expect(
+      shouldSkipByLanguage(null, 'zh-CN', 'TypeScript 6.0の新機能まとめ：型推論が大幅に改善', 'zh-CN')
+    ).toBe(false);
+    expect(
+      shouldSkipByLanguage(null, null, 'React 19のアップデート内容を解説', 'zh-CN')
+    ).toBe(false);
+  });
 });

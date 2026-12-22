@@ -77,7 +77,10 @@ function detectByCharset(text: string): LangCode | null {
 
   if (total === 0) return null;
 
-  if (kana / total >= 0.25) return 'ja';
+  // 日语含大量汉字，混入英文术语（如技术推文）时假名占比常在 10%~24% 之间，
+  // 若仅用 >= 0.25 阈值会落入下方 cjk >= 0.3 被误判为中文，导致 zh-CN 用户跳过日语正文。
+  // 中文正文极少出现 2 个以上平/片假名，因此 >= 2 个假名且占比 >= 8% 即判为日语。
+  if (kana / total >= 0.25 || (kana >= 2 && kana / total >= 0.08)) return 'ja';
   if (hangul / total >= 0.3) return 'ko';
   if (cjk / total >= 0.3) return 'zh';
 
