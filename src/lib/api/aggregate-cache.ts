@@ -1,5 +1,5 @@
 import { getCachedTranslation, setCachedTranslation } from '../cache';
-import { encodeBatch, parseEncodedBatch } from '../batch-protocol';
+import { decodeBatch, encodeBatch, parseEncodedBatch } from '../batch-protocol';
 
 // 聚合请求的逐段缓存读写。
 //
@@ -45,10 +45,16 @@ export async function lookupAggregateCache(
 }
 
 /**
- * 逐段写聚合缓存：模型按 `<<<N>>>` 协议返回整批译文，这里切回单段分别入库。
+ * 逐段写聚合缓存：模型按 `<<<N>>>` 协议返回整批译文，这里用 `decodeBatch` 切回
+ * 单段分别入库。
  *
- * 写入失败只记 warn（已计费的请求不能因为缓存问题进入降级重试）。切分失败则
- * 整体放弃逐段写 —— 宁可少缓存，也不能把错位的段落写进别的段的 key。
+ * 为什么不能用 `parseEncodedBatch` 解析模型输出：后者要求逐字节等于 `encodeBatch`，
+ * 而真实模型经常在段落间多输出空行、使用 CRLF、或把标记与译文写在同一行
+ * （`<<<1>>>你好`），会导致 `parseEncodedBatch` 返回 null、整批缓存静默丢失。
+ * `decodeBatch` 与翻译应用侧共用同一协议容错；出现 `suspicious`（重复或乱序 id）
+ * 时整体放弃写入，避免把错位译文写进别的段落 key。
+ *
+ * 写入失败只记 warn（已计费的请求不能因为缓存问题进入降级重试）。
  */
 export async function writeAggregateCache(
   requestText: string,
@@ -58,12 +64,14 @@ export async function writeAggregateCache(
 ): Promise<void> {
   const requestItems = parseEncodedBatch(requestText);
   if (!requestItems) return;
-  const responseItems = parseEncodedBatch(responseText);
-  if (!responseItems || responseItems.length !== requestItems.length) return;
+  const decoded = decodeBatch(responseText, requestItems.length);
+  if (decoded.suspicious || decoded.translations.size === 0) return;
 
-  for (let i = 0; i < requestItems.length; i++) {
+  for (const item of requestItems) {
+    const translated = decoded.translations.get(item.id);
+    if (!translated) continue;
     try {
-      await setCachedTranslation(requestItems[i].text, targetLang, responseItems[i].text, undefined, promptSalt);
+      await setCachedTranslation(item.text, targetLang, translated, undefined, promptSalt);
     } catch (error) {
       console.warn('[Translator] Failed to write aggregate translation cache:', error);
     }

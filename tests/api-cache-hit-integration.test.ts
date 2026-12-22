@@ -229,4 +229,49 @@ describe('缓存命中链路：升级后仍复用 v0.5.1 写入的条目', () =>
       settingsSpy.mockRestore();
     }
   });
+
+  test('聚合响应含段落间空行或标记同行时仍正常逐段写入缓存，二次请求命中缓存', async () => {
+    const store = new Map<string, string>();
+    const getSpy = spyOn(cache, 'getCachedTranslation').mockImplementation(
+      async (text: string, lang: string, salt = '') => {
+        const hit = store.get(`${text}:${lang}:${salt}`);
+        return hit === undefined ? null : { text: hit, hash: `${text}:${lang}:${salt}` };
+      }
+    );
+    const setSpy = spyOn(cache, 'setCachedTranslation').mockImplementation(
+      async (text: string, lang: string, translated: string, _hash?: string, salt = '') => {
+        store.set(`${text}:${lang}:${salt}`, translated);
+      }
+    );
+    const settingsSpy = spyOn(storage, 'getSettings').mockResolvedValue(settings() as never);
+    let fetchCalls = 0;
+    // 真实 LLM 常见输出：标记与译文同行 + 段落间多空行 + CRLF
+    globalThis.fetch = (async () => {
+      fetchCalls++;
+      return jsonResponse('<<<1>>>你好世界\r\n\r\n<<<2>>>\r\n第二段译文');
+    }) as typeof fetch;
+
+    const request = {
+      text: '<<<1>>>\nHello world\n<<<2>>>\nSecond paragraph',
+      targetLang: 'zh-CN' as const,
+      isAggregate: true,
+      hasPlaceholders: false,
+    };
+
+    try {
+      await translate(request);
+      expect(fetchCalls).toBe(1);
+      expect(store.size).toBe(2);
+
+      const second = await translate(request);
+      expect(second.providerId).toBe('cache');
+      expect(fetchCalls).toBe(1);
+      expect(second.text).toContain('你好世界');
+      expect(second.text).toContain('第二段译文');
+    } finally {
+      getSpy.mockRestore();
+      setSpy.mockRestore();
+      settingsSpy.mockRestore();
+    }
+  });
 });
