@@ -1,14 +1,18 @@
 import {
   isTranslatableBlock,
+  isSiteBlockElement,
   WHITELIST_TAGS,
   GRAYLIST_TAGS,
   HARD_EXCLUDE_TAGS,
   getDirectTextLength,
   isVisible,
-  isInlineOnlyGrayContainer
 } from '@/lib/block-detect';
 import { state, applySettingsToState } from './state';
-import { toggleElementDisplay } from './style-apply';
+import {
+  toggleElementDisplay,
+  isExternallyMutated,
+  releaseStaleTranslationState,
+} from './style-apply';
 import { translateSingleElement, retryFailedElement } from './translate';
 import { shouldRetryManually } from './retry';
 import {
@@ -77,7 +81,7 @@ function isCodeOrCodeBlock(el: HTMLElement): boolean {
   return false;
 }
 
-function findNearestTranslatableBlock(el: HTMLElement | null): HTMLElement | null {
+export function findNearestTranslatableBlock(el: HTMLElement | null): HTMLElement | null {
   if (!el) return null;
 
   let cur: HTMLElement | null = el;
@@ -89,8 +93,11 @@ function findNearestTranslatableBlock(el: HTMLElement | null): HTMLElement | nul
       return null;
     }
 
-    // 1. 优先匹配：高优先级的标准强段落
-    if (WHITELIST_TAGS.has(cur.tagName) && isTranslatableBlock(cur, undefined, undefined, false)) {
+    // 1. 优先匹配：高优先级的标准强段落，或站点规则显式声明的段落容器（如 X 的 tweetText）
+    if (
+      (WHITELIST_TAGS.has(cur.tagName) || isSiteBlockElement(cur)) &&
+      isTranslatableBlock(cur, undefined, undefined, false)
+    ) {
       return cur;
     }
 
@@ -106,11 +113,10 @@ function findNearestTranslatableBlock(el: HTMLElement | null): HTMLElement | nul
       }
     }
 
-    // 2.5 灰名单 + 仅行内子元素 + 无直接文本的容器（如 X 的推文正文 div）：
-    // 复用块判定的行内子树 helper，使这类容器同样可作为悬停目标；命中时
-    // 替换更内层的行内片段兜底，让悬停命中整段而非碎片，与整页翻译的
-    // 段落单元保持一致。结构判定自身受节点数上限约束，成本可控。
-    if (isInlineOnlyGrayContainer(cur)) {
+    // 2.5 灰名单段落升级：悬停在 div 段落内的 span / a 等行内子元素上时，
+    // 只要该灰名单容器本身通过整页块判定（无论直接文本占比达标还是仅含行内子树），
+    // 就升级为整段容器，与整页翻译的段落单元保持一致，避免只翻译单个行内碎片。
+    if (GRAYLIST_TAGS.has(cur.tagName) && isTranslatableBlock(cur, undefined, undefined, false)) {
       fallbackTarget = cur;
     }
 
@@ -158,6 +164,17 @@ function tryToggleDisplay(target: HTMLElement | null): boolean {
   const toggleEl = findShortcutTarget(target);
   if (!toggleEl) return false;
 
+  // 站点已原地改写内容（例如 X 翻译折叠推文后点击 Show more 展开全文）：
+  // 释放旧的短译文状态并返回 false，让本次悬停直接重新翻译展开后的完整内容，
+  // 而不是切换回旧的折叠译文。
+  const existing = state.elementMap.get(toggleEl);
+  if (existing && isExternallyMutated(toggleEl, existing)) {
+    if (hoverTarget === toggleEl) cancelHoverDebounce();
+    releaseStaleTranslationState(toggleEl);
+    if (lastShortcutToggledEl === toggleEl) lastShortcutToggledEl = null;
+    return false;
+  }
+
   if (lastShortcutToggledEl === toggleEl) {
     return true;
   }
@@ -170,7 +187,7 @@ function tryToggleDisplay(target: HTMLElement | null): boolean {
   // 判定走 retry.ts 的 shouldRetryManually：它放行 error / 残留属性，
   // 但对 pending（请求在飞）与 translated（该走切换）返回 false。
   // retryFailedElement 内部会清零自动重试预算并摘掉红虚线，用户手势永远可用。
-  if (shouldRetryManually(state.elementMap.get(toggleEl)?.status, toggleEl.hasAttribute(ERROR_ATTR))) {
+  if (shouldRetryManually(existing?.status, toggleEl.hasAttribute(ERROR_ATTR))) {
     // 第三参 true：悬停翻译不依赖整页翻译激活（state.isActive 恒为 false），
     // 不跳过该检查的话重试结果会被「用户已停止翻译」逻辑丢弃、译文永不渲染。
     void retryFailedElement(toggleEl, true);

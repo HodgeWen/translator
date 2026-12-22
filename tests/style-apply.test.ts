@@ -15,6 +15,8 @@ import {
 } from '../src/entrypoints/content/observer';
 import {
   applyTranslation,
+  isExternallyMutated,
+  releaseStaleTranslationState,
   restoreAll,
   toggleAllDisplay,
   toggleElementDisplay,
@@ -593,5 +595,96 @@ describe('手动重试（force）能重新渲染', () => {
     expect(el.textContent).toBe('你好世界示例');
     expect(state.elementMap.get(el)?.status).toBe('translated');
     expect(el.isConnected).toBe(true);
+  });
+});
+
+// ─── 站点原地改写检测（如 X 推文点击 Show more 展开全文） ────────────────
+describe('外部改写检测（X Show more 展开场景）', () => {
+  test('original 模式：未外部改写时，译文态和原文态均返回 false', async () => {
+    setupDom('<div id="t1" data-testid="tweetText"><span>Collapsed tweet...</span></div>');
+    resetState('original');
+    const el = paragraph('t1');
+
+    applyTranslation(el, inlineRender('折叠推文……'));
+    await flushDomUpdates();
+    const entry = state.elementMap.get(el)!;
+    expect(isExternallyMutated(el, entry)).toBe(false);
+
+    // 切回原文态也不应误判为外部改写
+    toggleElementDisplay(el);
+    expect(isExternallyMutated(el, entry)).toBe(false);
+  });
+
+  test('original 模式：点击 Show more 追加展开节点后，判定为外部改写且不回退旧译文', async () => {
+    setupDom('<div id="t1" data-testid="tweetText"><span>Collapsed tweet...</span></div>');
+    resetState('original');
+    const el = paragraph('t1');
+
+    applyTranslation(el, inlineRender('折叠推文……'));
+    await flushDomUpdates();
+
+    // 模拟 X 点击 Show more：在同一个 tweetText 容器内替换/追加完整全文
+    const fullSpan = document.createElement('span');
+    fullSpan.textContent = 'Collapsed tweet... and here is the full expanded text.';
+    el.replaceChildren(fullSpan);
+
+    const entry = state.elementMap.get(el)!;
+    expect(isExternallyMutated(el, entry)).toBe(true);
+
+    // toggleElementDisplay 不得把展开后的全文覆写回旧的短原文或短译文
+    toggleElementDisplay(el);
+    expect(el.textContent).toBe('Collapsed tweet... and here is the full expanded text.');
+    expect(state.elementMap.has(el)).toBe(false);
+    expect(el.hasAttribute('data-translator-processed')).toBe(false);
+
+    // 释放后可重新翻译完整全文
+    applyTranslation(el, inlineRender('折叠推文……以及展开后的完整全文。'));
+    await flushDomUpdates();
+    expect(el.textContent).toBe('折叠推文……以及展开后的完整全文。');
+  });
+
+  test('bilingual 模式：点击 Show more 展开后，释放旧状态会清除残留双语节点并保留全文', async () => {
+    setupDom('<div id="t1" data-testid="tweetText"><span>Short part</span></div>');
+    resetState('bilingual');
+    const el = paragraph('t1');
+
+    applyTranslation(el, inlineRender('简短部分'));
+    await flushDomUpdates();
+    expect(isExternallyMutated(el, state.elementMap.get(el)!)).toBe(false);
+
+    // 模拟 X 点击 Show more：往 tweetText 中追加展开后的新 span
+    const expanded = document.createElement('span');
+    expanded.textContent = ' and expanded second half';
+    el.appendChild(expanded);
+
+    expect(isExternallyMutated(el, state.elementMap.get(el)!)).toBe(true);
+
+    releaseStaleTranslationState(el);
+    expect(state.elementMap.has(el)).toBe(false);
+    expect(el.hasAttribute('data-translator-processed')).toBe(false);
+    expect(el.querySelector('[data-translator-bilingual]')).toBeNull();
+    expect(el.querySelector('[data-translator-br]')).toBeNull();
+    expect(el.textContent).toBe('Short part and expanded second half');
+  });
+
+  test('restoreAll 遇到已展开推文时保留展开全文，仅清理扩展残留节点与属性', async () => {
+    setupDom('<div id="t1" data-testid="tweetText"><span>Short part</span></div>');
+    resetState('bilingual');
+    const el = paragraph('t1');
+
+    applyTranslation(el, inlineRender('简短部分'));
+    await flushDomUpdates();
+
+    const expanded = document.createElement('span');
+    expanded.textContent = ' and expanded second half';
+    el.appendChild(expanded);
+
+    restoreAll();
+    await flushDomUpdates();
+
+    expect(el.querySelector('[data-translator-bilingual]')).toBeNull();
+    expect(el.querySelector('[data-translator-br]')).toBeNull();
+    expect(el.hasAttribute('data-translator-processed')).toBe(false);
+    expect(el.textContent).toBe('Short part and expanded second half');
   });
 });

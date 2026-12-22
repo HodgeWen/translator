@@ -124,17 +124,21 @@ function applyReplaceStyle(
   // 不保存 el.innerHTML：它只是 originalNodes 的字符串副本，仓库里没有任何读取方
   // （还原/切换一律走节点引用数组）。保存它等于给每个已翻译段落多留一份完整 HTML。
   // 快照原节点引用后，replaceChildren 会把它们移出 el（引用由数组持有）
+  const originalText = el.textContent?.trim() ?? '';
   const originalNodes = snapshotChildren<ChildNode>(el);
 
   const fragment = decodeInline(translatedText, fragments, styleTemplates);
   replaceChildrenWith(el, Array.from(fragment.childNodes) as ChildNode[]);
   const renderedNodes = snapshotChildren<ChildNode>(el);
+  const renderedText = el.textContent?.trim() ?? '';
 
   markTranslated(el);
 
   state.elementMap.set(el, {
     originalNodes,
     renderedNodes,
+    originalText,
+    renderedText,
     translatedText,
     status: 'translated',
     showingOriginal: false,
@@ -153,6 +157,7 @@ function restoreChildNodes(el: HTMLElement, elState: ElementState): void {
 function applyBilingualStyle(el: HTMLElement, translatedText: string, fragments: DocumentFragment[], styleTemplates: Element[]): void {
   // 快照子节点引用，原节点原地保留在 el 中。不得保存 append 后会被移空的
   // DocumentFragment（旧实现导致停止翻译时 append 空 fragment、段落被清空）
+  const originalText = el.textContent?.trim() ?? '';
   const originalNodes = snapshotChildren(el);
   const br = document.createElement('br');
   br.setAttribute('data-translator-br', 'true');
@@ -168,7 +173,7 @@ function applyBilingualStyle(el: HTMLElement, translatedText: string, fragments:
   // processed 始终保留以阻止重复收集。
   el.setAttribute('data-translator-processed', 'true');
 
-  state.elementMap.set(el, { originalNodes, translatedText, status: 'translated', showingOriginal: false });
+  state.elementMap.set(el, { originalNodes, originalText, translatedText, status: 'translated', showingOriginal: false });
 }
 
 function applyUnderlineStyle(el: HTMLElement, translatedText: string, fragments: DocumentFragment[], styleTemplates: Element[]): void {
@@ -182,15 +187,91 @@ function applyUnderlineStyle(el: HTMLElement, translatedText: string, fragments:
   wrapper.appendChild(decodeInline(translatedText, fragments, styleTemplates));
 
   replaceChildrenWith(el, [wrapper]);
+  const renderedText = el.textContent?.trim() ?? '';
   markTranslated(el);
 
   state.elementMap.set(el, {
     originalNodes,
     renderedNodes: [wrapper],
+    originalText,
+    renderedText,
     translatedText,
     status: 'translated',
     showingOriginal: false,
   });
+}
+
+// ─── 外部改写检测（如 X 点击 Show more 展开长推文）────────────────────
+
+function isTranslatorInjectedNode(node: ChildNode): boolean {
+  if (node.nodeType !== 1) return false;
+  const el = node as Element;
+  return el.hasAttribute('data-translator-br') || el.hasAttribute('data-translator-bilingual');
+}
+
+function childNodesMatch(actual: readonly ChildNode[], expected: readonly ChildNode[]): boolean {
+  if (actual.length !== expected.length) return false;
+  for (let i = 0; i < actual.length; i++) {
+    if (actual[i] !== expected[i]) return false;
+  }
+  return true;
+}
+
+/**
+ * 判断已翻译元素的内容是否已被宿主站点原地改写（例如 X 点击 Show more 展开
+ * 完整推文、SPA 虚拟列表复用节点）。
+ *
+ * 原理：对比当前 DOM 子节点引用与文本快照是否仍与本扩展最近一次写入（译文或
+ * 原文）一致；本扩展自身的 applyTranslation / toggleElementDisplay 会同步更新
+ * 快照，不会触发误判。
+ */
+export function isExternallyMutated(el: HTMLElement, elState: ElementState): boolean {
+  if (elState.status !== 'translated') return false;
+  if (!elState.originalNodes && !elState.renderedNodes) return false;
+
+  if (elState.renderedNodes) {
+    const expectedNodes = elState.showingOriginal ? elState.originalNodes : elState.renderedNodes;
+    const expectedText = elState.showingOriginal ? elState.originalText : elState.renderedText;
+    if (expectedNodes && !childNodesMatch(Array.from(el.childNodes), expectedNodes)) return true;
+    if (expectedText !== undefined && (el.textContent?.trim() ?? '') !== expectedText) return true;
+    return false;
+  }
+
+  // bilingual 模式：原节点与附加双语容器共存
+  let hasBilingualSpan = false;
+  const contentNodes: ChildNode[] = [];
+  for (const child of Array.from(el.childNodes)) {
+    if (isTranslatorInjectedNode(child)) {
+      if ((child as Element).hasAttribute('data-translator-bilingual')) hasBilingualSpan = true;
+      continue;
+    }
+    contentNodes.push(child);
+  }
+  if (!hasBilingualSpan) return true;
+  if (elState.originalNodes && !childNodesMatch(contentNodes, elState.originalNodes)) return true;
+  if (elState.originalText !== undefined) {
+    const currentText = contentNodes.map(n => n.textContent ?? '').join('').trim();
+    if (currentText !== elState.originalText) return true;
+  }
+  return false;
+}
+
+/**
+ * 释放已被站点改写的旧翻译状态：清理扩展元数据与残留的双语附加节点，但不还原
+ * 陈旧的 originalNodes，保留站点新展开的内容以便重新翻译。
+ */
+export function releaseStaleTranslationState(el: HTMLElement): void {
+  for (const child of Array.from(el.childNodes)) {
+    if (isTranslatorInjectedNode(child)) child.remove();
+  }
+  state.elementMap.delete(el);
+  state.pendingAggregateElements.delete(el);
+  state.observer?.unobserve(el);
+  el.removeAttribute('data-translator-processed');
+  el.removeAttribute('data-translator-error');
+  el.removeAttribute('data-translator-pending');
+  el.removeAttribute('data-translator-theme');
+  resetAutoRetryCount(el);
 }
 
 export function applyTranslation(el: HTMLElement, render: TranslationRender): void {
@@ -253,6 +334,12 @@ export function toggleElementDisplay(el: HTMLElement): void {
   // （originalNodes / renderedNodes 尚未写入），切换会把段落清空 ——
   // 旧的 wrapper 实现靠「cloneEl 不存在就 break」隐式达到同样效果。
   if (elState.status !== 'translated') return;
+  // 站点已原地改写内容（如 X 点击 Show more 展开长推文）：不能用陈旧的
+  // originalNodes / renderedNodes 覆盖新内容，释放旧状态交给后续重译。
+  if (isExternallyMutated(el, elState)) {
+    releaseStaleTranslationState(el);
+    return;
+  }
 
   // 目标态：当前显示原文 → 切到译文；反之切到原文
   const showOriginal = !elState.showingOriginal;
@@ -281,9 +368,11 @@ export function toggleElementDisplay(el: HTMLElement): void {
       if (showOriginal) {
         // 切到原文：隐藏双语附加段
         if (br) br.style.display = 'none';
-        if (biling) biling.style.display = 'none';
+        // CSS 对 [data-translator-bilingual][data-display='block'] 写了 display: block !important，
+        // 普通内联样式压不过它，必须带 important 才能隐藏
+        biling?.style.setProperty('display', 'none', 'important');
       } else {
-        // 切到译文：恢复可见
+        // 切到译文：恢复可见（赋值空串即移除内联 display，恢复 CSS 的块级样式）
         if (br) br.style.display = '';
         if (biling) biling.style.display = '';
       }
@@ -309,9 +398,17 @@ export function restoreAll(): void {
   for (const item of snapshots) {
     scheduleDOMUpdate(() => {
       const { el, elState } = item;
-      // 三种模式统一：把原节点放回 el（原地渲染下 el 从未离树，
-      // 无需再做 wrapper → el 的节点替换）
-      restoreChildNodes(el, elState);
+      // 若站点已原地改写内容（如 X 点击 Show more 展开全文），只清理本扩展注入的
+      // 双语节点与标记，不用陈旧的 originalNodes 覆盖新内容。
+      if (isExternallyMutated(el, elState)) {
+        for (const child of Array.from(el.childNodes)) {
+          if (isTranslatorInjectedNode(child)) child.remove();
+        }
+      } else {
+        // 三种模式统一：把原节点放回 el（原地渲染下 el 从未离树，
+        // 无需再做 wrapper → el 的节点替换）
+        restoreChildNodes(el, elState);
+      }
       el.removeAttribute('data-translator-processed');
       el.removeAttribute('data-translator-error');
       el.removeAttribute('data-translator-pending');

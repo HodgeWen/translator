@@ -6,7 +6,7 @@ import {
   resetAllAutoRetryCounts,
   resetAutoRetryCount,
 } from './state';
-import { restoreAll } from './style-apply';
+import { restoreAll, isExternallyMutated, releaseStaleTranslationState } from './style-apply';
 import { translateSingleElement, scheduleAggregateFlush } from './translate';
 import { injectStylesIntoShadowRoot } from './shadow-style';
 
@@ -169,26 +169,44 @@ let gcIntervalId: number | null = null;
 // （观察关系随被观察节点一起被 GC，无需显式 disconnect）。
 const observedShadowRoots = new Set<ShadowRoot>();
 
-// 扫描 scope（含其 open shadow root 的宿主树）内尚未注册的 open shadow root，
-// 用同一 mutationObserver 注册观察。初始收集（collectCandidatesWithShadow）能穿透
-// shadow root，但 MutationObserver 只观察显式注册的目标；不在此注册的话，
-// shadow root 内后续插入的内容永远不会进入翻译队列。
+// 扫描 scope（含其自身及其 open shadow root 的宿主树）内尚未注册的 open shadow root，
+// 用同一 mutationObserver 注册观察。采用零中间数组的迭代式 DFS，避免在大页面或高频
+// mutation flush 时调用 `Array.from(scope.querySelectorAll('*'))` 分配全子树数组；
+// 同时处理「新增节点自身就是 shadow host」的情形（querySelectorAll('*') 不包含自身）。
 function observeShadowRootsIn(scope: ParentNode): void {
   if (!mutationObserver) return;
-  // 递归进入已注册的 shadow root：`querySelectorAll('*')` 不穿透 shadow 边界，
-  // 嵌套 Web Components（shadow root 里再挂 shadow host）需要逐层扫描，
-  // 否则内层 shadow root 既不会被观察、也拿不到注入样式。
-  // 幂等由 observedShadowRoots 保证，递归深度受 shadow 嵌套层数天然约束。
-  const allElements = Array.from(scope.querySelectorAll('*')) as HTMLElement[];
-  for (const el of allElements) {
+  const stack: Element[] = [];
+  if (scope.nodeType === 1) {
+    stack.push(scope as Element);
+  } else {
+    let child = scope.lastElementChild;
+    while (child) {
+      stack.push(child);
+      child = child.previousElementSibling;
+    }
+  }
+
+  while (stack.length > 0) {
+    const el = stack.pop() as HTMLElement;
     const shadow = el.shadowRoot;
-    if (!shadow || observedShadowRoots.has(shadow)) continue;
-    observedShadowRoots.add(shadow);
-    // 先注入样式再注册观察：注入动作本身是 childList mutation，
-    // 放在 observe 之前可避免它被自己的 MutationObserver 当成新内容处理。
-    injectStylesIntoShadowRoot(shadow);
-    mutationObserver.observe(shadow, { childList: true, subtree: true, characterData: true });
-    observeShadowRootsIn(shadow);
+    if (shadow && !observedShadowRoots.has(shadow)) {
+      observedShadowRoots.add(shadow);
+      // 先注入样式再注册观察：注入动作本身是 childList mutation，
+      // 放在 observe 之前可避免它被自己的 MutationObserver 当成新内容处理。
+      injectStylesIntoShadowRoot(shadow);
+      mutationObserver.observe(shadow, { childList: true, subtree: true, characterData: true });
+      let shadowChild = shadow.lastElementChild;
+      while (shadowChild) {
+        stack.push(shadowChild);
+        shadowChild = shadowChild.previousElementSibling;
+      }
+    }
+
+    let child = el.lastElementChild;
+    while (child) {
+      stack.push(child);
+      child = child.previousElementSibling;
+    }
   }
 }
 
@@ -280,15 +298,7 @@ function findStaleTranslatedAncestor(node: HTMLElement | null): HTMLElement | nu
  * 站点把段落改成新英文后被还原成旧原文）。所以只清状态、不动 DOM。
  */
 function releaseTranslatedElement(el: HTMLElement): void {
-  state.elementMap.delete(el);
-  el.removeAttribute('data-translator-processed');
-  el.removeAttribute('data-translator-error');
-  el.removeAttribute('data-translator-pending');
-  el.removeAttribute('data-translator-theme');
-  state.pendingAggregateElements.delete(el);
-  state.observer?.unobserve(el);
-  // 复位自动重试计数：内容已变，应重新获得完整重试预算
-  resetAutoRetryCount(el);
+  releaseStaleTranslationState(el);
 }
 
 /**
@@ -353,10 +363,23 @@ export function setupMutationObserver(): void {
       added = true;
     }
 
-    // 第二遍：childList 新增节点 —— 仅入队 + 调度 flush，避免对每条 mutation
-    // 同步跑 querySelectorAll + 可见性判定。自己写入的译文节点直接丢弃
-    // （见 isInsideTranslatedBlock 注释）。
+    // 第二遍：childList 变更 —— 先检测「站点原地改写已翻译段落」（如 X 点击
+    // Show more 往同一 div[data-testid="tweetText"] 插入展开后的新 span）。
+    // 本扩展自己写入的译文节点会同步更新快照，isExternallyMutated 为 false，
+    // 因此不会自激循环；只有站点外部改写才会释放旧状态并重新入队翻译。
     for (const m of mutations) {
+      if (m.type !== 'childList') continue;
+      const targetEl = m.target instanceof HTMLElement ? m.target : m.target.parentElement;
+      const stale = findStaleTranslatedAncestor(targetEl);
+      if (stale) {
+        const entry = state.elementMap.get(stale);
+        if (entry && isExternallyMutated(stale, entry)) {
+          releaseTranslatedElement(stale);
+          pendingMutationNodes.add(stale);
+          added = true;
+        }
+      }
+
       m.addedNodes.forEach((node) => {
         if (!(node instanceof HTMLElement) || !node.isConnected) return;
         if (isInsideTranslatedBlock(node)) return;

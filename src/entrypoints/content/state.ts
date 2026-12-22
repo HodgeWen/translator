@@ -16,6 +16,10 @@ export interface ElementState {
   // 这里保存渲染出来的子节点，Ctrl+悬浮 / Alt+W 切换时直接换回，
   // 不再需要「wrapper 占位 + 反查原 el」机制（那会让原节点离树、监听器失效）。
   renderedNodes?: ChildNode[];
+  // 渲染时的原文 / 译文纯文本快照，用于检测站点在原地改写内容（如 X 点击
+  // Show more 展开长推文、React 虚拟列表复用），避免继续复用旧的短译文或旧原文。
+  originalText?: string;
+  renderedText?: string;
   translatedText: string;
   status: 'idle' | 'pending' | 'translated' | 'error';
   showingOriginal: boolean;
