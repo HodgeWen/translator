@@ -151,18 +151,6 @@ function isInlineOnlySubtreeContainer(el: HTMLElement): boolean {
   return summary !== null && isInlineOnlySubtree(summary);
 }
 
-/**
- * 「灰名单 + 无直接文本 + 仅行内子元素」的容器（如 X 的推文正文 div）。
- * 供块判定与悬停兜底共用，使这类容器可作为翻译单元 / 悬停目标。
- */
-export function isInlineOnlyGrayContainer(el: HTMLElement): boolean {
-  return (
-    GRAYLIST_TAGS.has(el.tagName) &&
-    getDirectTextLength(el) === 0 &&
-    isInlineOnlySubtreeContainer(el)
-  );
-}
-
 // 候选标签集合：遍历时按标签名 O(1) 命中，避免每个节点都跑一次选择器引擎。
 const CANDIDATE_TAG_SET: ReadonlySet<string> = new Set([...WHITELIST_TAGS, ...GRAYLIST_TAGS]);
 
@@ -170,12 +158,16 @@ const CANDIDATE_TAG_SET: ReadonlySet<string> = new Set([...WHITELIST_TAGS, ...GR
  * 候选标签判定。HTML 文档里 tagName 恒为大写（O(1) 命中，零分配）；
  * XHTML（application/xhtml+xml）等保留小写的文档走一次 toUpperCase 兜底，
  * 保证与旧实现 querySelectorAll(CANDIDATE_SELECTOR) 的大小写不敏感语义一致。
+ * 若站点规则通过 blockSelectors 声明了非白/灰名单元素，同样纳入候选。
  */
 function isCandidateElement(el: Element): boolean {
   const tag = el.tagName;
   if (CANDIDATE_TAG_SET.has(tag)) return true;
   // 首字符非大写字母（> 'Z'）时才可能需要归一化，避免每个元素都分配新字符串
-  return tag.charCodeAt(0) > 90 && CANDIDATE_TAG_SET.has(tag.toUpperCase());
+  if (tag.charCodeAt(0) > 90 && CANDIDATE_TAG_SET.has(tag.toUpperCase())) return true;
+  const compiled = getCompiledActiveRules();
+  if (!compiled.hasNonCandidateBlockSelector) return false;
+  return matchesSelectorList(el as HTMLElement, compiled.blockSelector, compiled.blockSelectors);
 }
 
 export function getDirectTextLength(el: HTMLElement): number {
@@ -193,27 +185,123 @@ export function getDirectTextLength(el: HTMLElement): number {
 // ─── 活跃站点规则缓存（按 URL） ──────────────────────────────────────
 // hasExcludedAncestor 对每个候选的祖先链都要判定站点排除规则，而
 // getActiveRules 内部要 new URL() + filter。候选量大时是明显热点。
-// 这里按 location.href 字符串缓存结果：SPA 路由变化（pushState/replaceState）
-// 会改变 href，下次调用即失效重算，不会把上一页的规则带到新页面。
-// 缓存只保存「字符串 → 规则数组」的纯数据，规则对象本身无状态，不持有 DOM，
-// 因此不会泄漏跨页面状态，也不会阻止 GC。
-let cachedRules: SiteRule[] | null = null;
+// 这里按 location.href 字符串缓存结果并预编译合并选择器：
+// - excludeSelectors 合并成单条选择器，把每个候选的 N 次 closest 压成 1 次；
+// - blockSelectors 同样合并，且标记是否存在非白/灰名单标签（如 YouTube 自定义
+//   元素），无此类选择器时 DFS 遍历非候选标签零 matches 开销。
+// SPA 路由变化（pushState/replaceState）会改变 href，下次调用即失效重算。
+interface CompiledActiveRules {
+  rules: SiteRule[];
+  excludeSelectors: string[];
+  excludeSelector: string | null;
+  blockSelectors: string[];
+  blockSelector: string | null;
+  hasNonCandidateBlockSelector: boolean;
+}
+
+const EMPTY_COMPILED_RULES: CompiledActiveRules = {
+  rules: [],
+  excludeSelectors: [],
+  excludeSelector: null,
+  blockSelectors: [],
+  blockSelector: null,
+  hasNonCandidateBlockSelector: false,
+};
+
+let cachedCompiled: CompiledActiveRules | null = null;
 let cachedHref: string | null = null;
+
+function isCandidateTagSelector(selector: string): boolean {
+  const parts = selector.trim().split(/[\s>+~]+/);
+  const last = parts[parts.length - 1] ?? '';
+  const match = /^([a-zA-Z][a-zA-Z0-9-]*)/.exec(last);
+  return match !== null && CANDIDATE_TAG_SET.has(match[1].toUpperCase());
+}
+
+function compileRules(rules: SiteRule[]): CompiledActiveRules {
+  if (rules.length === 0) return EMPTY_COMPILED_RULES;
+  const excludeSelectors: string[] = [];
+  const blockSelectors: string[] = [];
+  for (const rule of rules) {
+    if (rule.excludeSelectors) excludeSelectors.push(...rule.excludeSelectors);
+    if (rule.blockSelectors) blockSelectors.push(...rule.blockSelectors);
+  }
+  return {
+    rules,
+    excludeSelectors,
+    excludeSelector: excludeSelectors.length > 0 ? excludeSelectors.join(', ') : null,
+    blockSelectors,
+    blockSelector: blockSelectors.length > 0 ? blockSelectors.join(', ') : null,
+    hasNonCandidateBlockSelector: blockSelectors.some((sel) => !isCandidateTagSelector(sel)),
+  };
+}
+
+function getCompiledActiveRules(): CompiledActiveRules {
+  if (typeof window === 'undefined' || typeof window.location === 'undefined') {
+    return EMPTY_COMPILED_RULES;
+  }
+  const href = window.location.href;
+  if (cachedCompiled !== null && cachedHref === href) return cachedCompiled;
+  cachedCompiled = compileRules(getActiveRules(href));
+  cachedHref = href;
+  return cachedCompiled;
+}
+
+function matchesSelectorList(el: HTMLElement, combined: string | null, list: string[]): boolean {
+  if (!combined) return false;
+  try {
+    return el.matches(combined);
+  } catch {
+    for (const selector of list) {
+      try {
+        if (el.matches(selector)) return true;
+      } catch {
+        // 忽略个别不被当前引擎支持的选择器
+      }
+    }
+    return false;
+  }
+}
+
+function closestSelectorList(el: HTMLElement, combined: string | null, list: string[]): boolean {
+  if (!combined) return false;
+  try {
+    return el.closest(combined) !== null;
+  } catch {
+    for (const selector of list) {
+      try {
+        if (el.closest(selector) !== null) return true;
+      } catch {
+        // 忽略个别不被当前引擎支持的选择器
+      }
+    }
+    return false;
+  }
+}
 
 /** 取当前页面活跃规则（按 href 缓存）。非浏览器环境下返回空数组。 */
 export function getCachedActiveRules(): SiteRule[] {
-  if (typeof window === 'undefined' || typeof window.location === 'undefined') return [];
-  const href = window.location.href;
-  if (cachedRules !== null && cachedHref === href) return cachedRules;
-  cachedRules = getActiveRules(href);
-  cachedHref = href;
-  return cachedRules;
+  return getCompiledActiveRules().rules;
 }
 
 /** 清空规则缓存（供测试与极端场景手动失效；正常路径靠 href 比较自动失效）。 */
 export function clearActiveRulesCache(): void {
-  cachedRules = null;
+  cachedCompiled = null;
   cachedHref = null;
+}
+
+/** 元素自身是否命中当前活跃站点规则的显式段落选择器（blockSelectors）。 */
+export function isSiteBlockElement(el: HTMLElement): boolean {
+  const compiled = getCompiledActiveRules();
+  return matchesSelectorList(el, compiled.blockSelector, compiled.blockSelectors);
+}
+
+/** 元素是否严格位于站点显式段落容器内部（不应再被拆成更小的独立翻译单元）。 */
+function hasSiteBlockAncestor(el: HTMLElement): boolean {
+  const parent = el.parentElement;
+  if (!parent) return false;
+  const compiled = getCompiledActiveRules();
+  return closestSelectorList(parent, compiled.blockSelector, compiled.blockSelectors);
 }
 
 function hasExcludedAncestor(
@@ -222,18 +310,14 @@ function hasExcludedAncestor(
   safeCache?: WeakSet<HTMLElement>,
   relaxed?: boolean,
 ): boolean {
-  // 检查特定网站的排除规则（按 href 缓存的活跃规则，避免每个候选重复
-  // new URL() + filter 的热点开销）
-  const activeRules = getCachedActiveRules();
-  for (const rule of activeRules) {
-    if (rule.excludeSelectors) {
-      for (const selector of rule.excludeSelectors) {
-        if (el.closest(selector)) {
-          excludedCache?.add(el);
-          return true;
-        }
-      }
-    }
+  // 检查特定网站的排除规则（按 href 缓存并合并选择器，把每个候选的 N 次
+  // closest 祖先链遍历压成单次调用）
+  const compiled = getCompiledActiveRules();
+  if (closestSelectorList(el, compiled.excludeSelector, compiled.excludeSelectors)) {
+    excludedCache?.add(el);
+    return true;
+  }
+  for (const rule of compiled.rules) {
     if (rule.shouldExclude?.(el)) {
       // shouldExclude 语义为「仅排除候选自身」：不写入 excludedCache，后代
       // 候选独立判定（如 X 未登录回复 li 整条排除，但其内的推文正文 div 仍
@@ -322,9 +406,12 @@ export function isTranslatableBlock(
 
   const isWhitelist = WHITELIST_TAGS.has(tag);
   const isGraylist = GRAYLIST_TAGS.has(tag);
-  if (!relaxed && !isWhitelist && !isGraylist) return false;
+  const isSiteBlock = isSiteBlockElement(el);
+  if (!relaxed && !isWhitelist && !isGraylist && !isSiteBlock) return false;
 
   if (hasExcludedAncestor(el, excludedCache, safeCache, relaxed)) return false;
+  // 严格位于站点显式段落容器内部的元素不再独立成块，避免把整条推文拆成内部碎片
+  if (!relaxed && !isSiteBlock && hasSiteBlockAncestor(el)) return false;
 
   const text = el.textContent?.trim() ?? '';
   const minLen = relaxed ? 1 : MIN_TEXT_LENGTH;
@@ -340,7 +427,7 @@ export function isTranslatableBlock(
 
   if (!isVisible(el)) return false;
 
-  if (!relaxed && isGraylist) {
+  if (!relaxed && isGraylist && !isSiteBlock) {
     const directLen = getDirectTextLength(el);
     const totalLen = text.length;
     if (totalLen === 0) return false;
@@ -465,11 +552,15 @@ export function collectBlocks(root: ParentNode = document): HTMLElement[] {
       if (passedSet.has(parent)) {
         const parentDirectLen = getDirectTextLength(parent);
         const parentTotalLen = (parent.textContent?.trim() ?? '').length;
-        if (parentTotalLen > 0 && parentDirectLen / parentTotalLen < DIRECT_TEXT_RATIO_THRESHOLD) {
+        if (
+          !isSiteBlockElement(parent) &&
+          parentTotalLen > 0 &&
+          parentDirectLen / parentTotalLen < DIRECT_TEXT_RATIO_THRESHOLD
+        ) {
           // 父节点直接文本不够 → 子夺权，标记父被抑制，并继续检查更外层
           suppressed.add(parent);
         } else {
-          // 该祖先自身承担翻译，当前候选被它覆盖
+          // 该祖先自身承担翻译（含站点显式段落容器），当前候选被它覆盖
           hasAncestorInSet = true;
           break;
         }

@@ -10,7 +10,20 @@ import type { SiteRule } from './index'
 //   data-testid、无 <time>，结构与语义类名见下（x-* 前缀为该变体设计系统类）。
 export const twitterRule: SiteRule = {
   id: 'twitter',
-  matches: (url) => url.hostname === 'twitter.com' || url.hostname === 'x.com',
+  matches: (url) =>
+    url.hostname === 'twitter.com' ||
+    url.hostname === 'x.com' ||
+    url.hostname === 'mobile.twitter.com' ||
+    url.hostname === 'mobile.x.com',
+  // 显式段落容器：X 的推文正文常内嵌行内 div（如 @mention / #hashtag / 链接的
+  // div.r-xoduu5）或超 100 节点的长推文 / 长文段落，若走灰名单启发式会被拒绝，
+  // 导致整页漏翻或 Ctrl+悬浮退化为按单个 span 一句一句翻译。
+  blockSelectors: [
+    'div[data-testid="tweetText"]', // 登录态推文正文（主推文 / 回复 / 引用推文）
+    'div[data-testid="UserDescription"]', // 登录态用户简介
+    'div.public-DraftStyleDefault-block', // X 长文（Articles）Draft.js 正文段落
+    'div[dir="auto"].whitespace-pre-wrap' // 未登录服务端渲染变体的推文正文
+  ],
   excludeSelectors: [
     // ── 登录态（React 应用）锚点 ──
     'div[data-testid="User-Name"]', // 用户名区：昵称 / @handle / 认证标 / 相对时间戳

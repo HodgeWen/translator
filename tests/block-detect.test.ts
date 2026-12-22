@@ -10,6 +10,7 @@ import {
   isVisible,
   type NodeSummary
 } from '../src/lib/block-detect'
+import { findNearestTranslatableBlock } from '../src/entrypoints/content/ctrl-hover'
 
 // 摘要构造辅助：等价于 DOM 的文本节点 / 元素节点
 function text(): NodeSummary {
@@ -383,5 +384,77 @@ describe('isVisible 分支', () => {
     expect(isVisible(p)).toBe(false)
     // 块判定在无布局环境下同样不应抛错
     expect(() => isTranslatableBlock(p)).not.toThrow()
+  })
+})
+
+describe('X（Twitter）整段翻译与悬停命中', () => {
+  test('含行内 div（mention/hashtag）的 tweetText 作为单一整段收集，不被拆成内部碎片', () => {
+    const doc = setupDom(
+      '<article>' +
+        '<div id="tweet" data-testid="tweetText" lang="en">' +
+        '<span id="s1">First sentence of the post. </span>' +
+        '<div id="mention" class="css-175oi2r r-xoduu5"><span><a id="a1" href="/openai">@OpenAI</a></span></div>' +
+        '<span id="s2"> Second sentence continues here.</span>' +
+        '</div>' +
+        '</article>',
+      'https://x.com/home'
+    )
+
+    // 整页收集：只返回外层 tweetText，内部 div.r-xoduu5 不触发子夺权
+    expect(tags(collectBlocks(doc))).toEqual(['DIV#tweet'])
+
+    // 增量收集只扫到内部 mention div 时，也不得将其单独拆出
+    const mention = doc.getElementById('mention') as unknown as HTMLElement
+    expect(collectBlocks(mention)).toEqual([])
+
+    // Ctrl+悬停命中任一子 span / a，均直接返回整条 tweetText
+    const s1 = doc.getElementById('s1') as unknown as HTMLElement
+    const s2 = doc.getElementById('s2') as unknown as HTMLElement
+    const a1 = doc.getElementById('a1') as unknown as HTMLElement
+    expect(findNearestTranslatableBlock(s1)?.id).toBe('tweet')
+    expect(findNearestTranslatableBlock(s2)?.id).toBe('tweet')
+    expect(findNearestTranslatableBlock(a1)?.id).toBe('tweet')
+  })
+
+  test('超过 100 个节点的长推文与 X 长文段落仍整段收集与悬停命中', () => {
+    const manySpans = Array.from({ length: 60 }, (_, i) => `<span id="p${i}">Sentence ${i}. </span>`).join('')
+    const doc = setupDom(
+      `<div id="long-tweet" data-testid="tweetText">${manySpans}</div>` +
+        `<div id="article-para" class="public-DraftStyleDefault-block">${manySpans}</div>`,
+      'https://x.com/user/status/123'
+    )
+
+    expect(tags(collectBlocks(doc))).toEqual(['DIV#long-tweet', 'DIV#article-para'])
+    const innerSpan = doc.getElementById('p5') as unknown as HTMLElement
+    expect(findNearestTranslatableBlock(innerSpan)?.id).toBe('long-tweet')
+  })
+
+  test('含直接文本与行内子元素的 div 段落：悬停在子 span 上升级为整段容器', () => {
+    const doc = setupDom(
+      '<div id="para" dir="auto" class="whitespace-pre-wrap">Intro text before <span id="mid">highlighted phrase</span> and trailing text.</div>',
+      'https://x.com/jack/status/20'
+    )
+    const mid = doc.getElementById('mid') as unknown as HTMLElement
+    expect(findNearestTranslatableBlock(mid)?.id).toBe('para')
+  })
+
+  test('非 X 站点的普通混合文本 div 段落：悬停在子 span 上同样升级为整段容器', () => {
+    const doc = setupDom(
+      '<div id="generic">Opening words of the paragraph <span id="inner">inline part</span> closing words.</div>',
+      'https://example.com/post'
+    )
+    const inner = doc.getElementById('inner') as unknown as HTMLElement
+    expect(findNearestTranslatableBlock(inner)?.id).toBe('generic')
+  })
+
+  test('YouTube 自定义元素 yt-attributed-string#content-text 作为整段收集且排除元数据', () => {
+    const doc = setupDom(
+      '<div id="comment">' +
+        '<a id="author-text"><span>@creator</span></a>' +
+        '<yt-attributed-string id="content-text"><span>Great video! </span><a href="#t=10">0:10</a><span> Loved the explanation.</span></yt-attributed-string>' +
+        '</div>',
+      'https://www.youtube.com/watch?v=abc'
+    )
+    expect(tags(collectBlocks(doc))).toEqual(['YT-ATTRIBUTED-STRING#content-text'])
   })
 })
